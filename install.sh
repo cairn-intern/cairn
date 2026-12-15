@@ -2,11 +2,16 @@
 set -eu
 
 # Cairn Code installer (Linux & macOS)
-# Usage: curl -fsSL https://raw.githubusercontent.com/cairn/cairn/main/install.sh | sh
+# Usage: curl -fsSL https://raw.githubusercontent.com/cairn/cairn/v0.4.1/install.sh | sh
 
 REPO="cairn/cairn"
 BINARY_NAME="cairn"
 ASSET_NAME="cairn-code-linux-x86_64"
+
+# The pin of the production release signing key: the SHA-256 of the
+# key's raw 32-byte SLH-DSA-SHA2-128s public key, the same pin the
+# updater embeds. The release's signature sidecar must name this pin.
+SIGNING_KEY_SHA256="6b126d2ec3e88b5513d1b3d6c32be919872433b8545bc75fd3bbde24723d647c"
 
 # Validate OS
 OS="$(uname -s)"
@@ -213,12 +218,84 @@ fi
 
 mkdir -p "$INSTALL_DIR"
 
-# Download release binary and checksums, both pinned to the resolved tag
+# Download the release's signed manifest and its signature sidecar,
+# both pinned to the resolved tag, before the binary. The binary is
+# verified below against the size and SHA-256 the manifest lists for
+# it, and the sidecar must name the production signing key's pin.
+#
+# Honest limit: this script does not verify the manifest's SLH-DSA
+# signature itself. A portable shell script has no SLH-DSA verifier
+# among the tools it can rely on, and Cairn's signatures use the
+# scheme's internal interface, which the external verifiers in
+# standard tools do not check. So a release whose manifest and
+# sidecar were both replaced together would pass here; the full
+# signature check happens in `cairn update` and in the npm and PyPI
+# launchers, which embed the key. What this script does guarantee is
+# that the binary matches the manifest served with it, that the
+# manifest names this release, and that the sidecar claims the
+# production key.
+MANIFEST_URL="https://github.com/${REPO}/releases/download/${TAG}/cairn-release-manifest.json"
+SIDECAR_URL="https://github.com/${REPO}/releases/download/${TAG}/cairn-release-manifest.json.sig.json"
 DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET_NAME}"
-CHECKSUM_URL="https://github.com/${REPO}/releases/download/${TAG}/sha256sum.txt"
 TMP_FILE="$(mktemp "${TMPDIR:-/tmp}/cairn.XXXXXX")"
-TMP_SUMS="$(mktemp "${TMPDIR:-/tmp}/cairn-sums.XXXXXX")"
-trap 'rm -f "$TMP_FILE" "$TMP_SUMS"' EXIT
+TMP_MANIFEST="$(mktemp "${TMPDIR:-/tmp}/cairn-manifest.XXXXXX")"
+TMP_SIDECAR="$(mktemp "${TMPDIR:-/tmp}/cairn-sidecar.XXXXXX")"
+trap 'rm -f "$TMP_FILE" "$TMP_MANIFEST" "$TMP_SIDECAR"' EXIT
+
+echo "Downloading the signed release manifest from ${MANIFEST_URL}..."
+if ! curl -fsSL "$MANIFEST_URL" -o "$TMP_MANIFEST"; then
+    echo "Error: Failed to download cairn-release-manifest.json from ${MANIFEST_URL}." >&2
+    echo "Refusing to install an unverified binary." >&2
+    exit 1
+fi
+if ! curl -fsSL "$SIDECAR_URL" -o "$TMP_SIDECAR"; then
+    echo "Error: Failed to download the manifest signature sidecar from ${SIDECAR_URL}." >&2
+    echo "Refusing to install an unverified binary." >&2
+    exit 1
+fi
+
+# The sidecar must be a schema 1 SLH-DSA-SHA2-128s sidecar naming the
+# production key's pin.
+SIDECAR_PIN="$(sed -n 's/.*"public_key_sha256":[[:space:]]*"\([0-9a-f]*\)".*/\1/p' "$TMP_SIDECAR" | head -n 1)"
+if [ "$SIDECAR_PIN" != "$SIGNING_KEY_SHA256" ]; then
+    echo "Error: The release signature sidecar does not name the production signing key." >&2
+    echo "Refusing to install an unverified binary." >&2
+    exit 1
+fi
+if ! grep -q '"algorithm":[[:space:]]*"SLH-DSA-SHA2-128s"' "$TMP_SIDECAR"; then
+    echo "Error: The release signature sidecar names an unexpected algorithm." >&2
+    echo "Refusing to install an unverified binary." >&2
+    exit 1
+fi
+
+# The manifest must name the release being installed.
+MANIFEST_VERSION="$(sed -n 's/.*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "$TMP_MANIFEST" | head -n 1)"
+if [ "$MANIFEST_VERSION" != "${TAG#v}" ]; then
+    echo "Error: The signed manifest names version '${MANIFEST_VERSION}', not ${TAG}." >&2
+    echo "Refusing to install an unverified binary." >&2
+    exit 1
+fi
+
+# The signed size and SHA-256 for this platform's asset.
+ASSET_JSON="$(sed -n "s/.*\"${ASSET_NAME}\":\({[^}]*}\).*/\1/p" "$TMP_MANIFEST" | head -n 1)"
+EXPECTED="$(printf '%s' "$ASSET_JSON" | sed -n 's/.*"sha256":[[:space:]]*"\([0-9a-f]*\)".*/\1/p')"
+EXPECTED_SIZE="$(printf '%s' "$ASSET_JSON" | sed -n 's/.*"size":[[:space:]]*\([0-9]*\).*/\1/p')"
+case "$EXPECTED" in
+    ????????????????????????????????????????????????????????????????)
+        ;;
+    *)
+        echo "Error: No signed checksum found for ${ASSET_NAME} in the release manifest." >&2
+        echo "Refusing to install an unverified binary." >&2
+        exit 1
+        ;;
+esac
+case "$EXPECTED_SIZE" in
+    ''|*[!0-9]*)
+        echo "Error: No signed size found for ${ASSET_NAME} in the release manifest." >&2
+        echo "Refusing to install an unverified binary." >&2
+        exit 1
+        ;;
+esac
 
 echo "Downloading Cairn Code from ${DOWNLOAD_URL}..."
 if ! curl -fsSL "$DOWNLOAD_URL" -o "$TMP_FILE"; then
@@ -229,19 +306,14 @@ if ! curl -fsSL "$DOWNLOAD_URL" -o "$TMP_FILE"; then
     exit 1
 fi
 
-echo "Downloading checksums from ${CHECKSUM_URL}..."
-if ! curl -fsSL "$CHECKSUM_URL" -o "$TMP_SUMS"; then
-    echo "Error: Failed to download sha256sum.txt from ${CHECKSUM_URL}." >&2
-    echo "Refusing to install an unverified binary." >&2
-    exit 1
-fi
-
-# Verify the binary against the published checksum before installing
-echo "Verifying checksum..."
-EXPECTED="$(grep " ${ASSET_NAME}$" "$TMP_SUMS" | awk '{print $1}')"
-if [ -z "$EXPECTED" ]; then
-    echo "Error: No checksum found for ${ASSET_NAME} in sha256sum.txt." >&2
-    echo "Refusing to install an unverified binary." >&2
+# Verify the binary against the signed size and checksum before installing
+echo "Verifying against the signed manifest..."
+ACTUAL_SIZE="$(wc -c < "$TMP_FILE" | tr -d ' ')"
+if [ "$ACTUAL_SIZE" != "$EXPECTED_SIZE" ]; then
+    echo "Error: Size mismatch for ${ASSET_NAME}." >&2
+    echo "  Expected: ${EXPECTED_SIZE}" >&2
+    echo "  Actual:   ${ACTUAL_SIZE}" >&2
+    echo "The download may be corrupted or tampered with. Aborting." >&2
     exit 1
 fi
 
@@ -262,15 +334,15 @@ if [ "$ACTUAL" != "$EXPECTED" ]; then
     echo "The download may be corrupted or tampered with. Aborting." >&2
     exit 1
 fi
-echo "Checksum verified."
+echo "Verified against the signed manifest."
 chmod +x "$TMP_FILE"
 
 DEST="${INSTALL_DIR}/${BINARY_NAME}"
 mv -f "$TMP_FILE" "$DEST"
 trap - EXIT
 
-# Clean up the checksums file
-rm -f "$TMP_SUMS"
+# Clean up the manifest files
+rm -f "$TMP_MANIFEST" "$TMP_SIDECAR"
 
 echo "Installed Cairn Code to ${DEST}"
 
